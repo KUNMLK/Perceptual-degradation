@@ -14,6 +14,10 @@ def main(mode):
     parser.add_argument("--terrain", default="mixed", help="mixed, a terrain key, or course (play only)")
     parser.add_argument("--level", type=int, choices=range(9), help="Fixed terrain row for check/play")
     parser.add_argument("--seed", type=int, default=42)
+    if mode == "prh":
+        parser.add_argument("--blind", type=Path, required=True)
+        parser.add_argument("--student", type=Path, required=True)
+        parser.add_argument("--max_iterations", type=int, default=500)
     if mode == "train":
         parser.add_argument("--max_iterations", type=int, default=5000)
         parser.add_argument("--teacher_checkpoint", type=Path)
@@ -48,7 +52,10 @@ def main(mode):
         parser.error("num_envs must be positive")
     if mode == "train" and (args.max_iterations < 1 or args.mix_steps < 0):
         parser.error("Expected positive iterations and non-negative mix_steps")
-    for key in ("teacher_checkpoint", "resume", "checkpoint"):
+    if mode == "prh" and (args.task != "G1-Depth-Student-Velocity-v0" or args.max_iterations < 1
+                          or args.level is not None or args.terrain == "course"):
+        parser.error("PRH needs the Student task, positive iterations and a training terrain")
+    for key in ("teacher_checkpoint", "resume", "checkpoint", "blind", "student"):
         value = getattr(args, key, None)
         if value and not value.is_file():
             parser.error(f"Missing {key}: {value}")
@@ -86,7 +93,7 @@ def run(mode, args, app):
         raise ValueError(f"Choose one of {list(TASKS)}")
     if mode == "train" and (role == "Student") != bool(args.teacher_checkpoint):
         raise ValueError("Only Student training requires --teacher_checkpoint <Teacher PPO .pt>")
-    count = args.num_envs or (None if mode == "train" else 8)
+    count = args.num_envs or (None if mode in ("train", "prh") else 8)
     cfg = parse_env_cfg(args.task, device=args.device, num_envs=count)
     cfg.seed = args.seed
     generator = cfg.scene.terrain.terrain_generator
@@ -101,7 +108,7 @@ def run(mode, args, app):
         cfg.scene.terrain.max_init_terrain_level = 0
     from bilnd_depth_lab.assets.robots.unitree import validate_urdf
     validate_urdf(cfg.scene.robot.spawn.asset_path, cfg.scene.robot.joint_sdk_names)
-    if mode != "train":
+    if mode not in ("train", "prh"):
         cfg.commands.base_velocity.ranges = cfg.commands.base_velocity.limit_ranges.copy()
         cfg.curriculum.lin_vel_cmd_levels = None
         cfg.events.push_robot = None
@@ -133,6 +140,12 @@ def run(mode, args, app):
             raise ValueError("Unexpected robot or observation configuration")
         if role == "Student" and obs["depth"].shape[1] != 7296:
             raise ValueError("Expected three 38x64 frames")
+        if mode == "prh":
+            from bilnd_depth_lab.prh import train
+            log = Path("logs/prh") / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+            log.mkdir(parents=True)
+            (log / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
+            return train(env, args, log)
         if mode == "train":
             log = Path("logs/rsl_rl") / ("g1_" + role.lower()) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
             log.mkdir(parents=True)

@@ -1,4 +1,8 @@
-# G1 RL Lab
+# Perceptual Degradation · Unitree G1
+
+[PRH 中文实验指南](PRH.md) · [原始基线快照](https://github.com/KUNMLK/Perceptual-degradation/tree/0733e9275d8ea5fcb263143a13b563fa8f984edb)
+
+This research fork adds a trainable reliability map, hard Student/Blind routing and a short-lived residual handover. See [PRH.md](PRH.md) for training, MuJoCo controls, ablations and limitations. Original tasks remain available below.
 
 [![Isaac Sim](https://img.shields.io/badge/Isaac_Sim-5.0-silver)](https://docs.isaacsim.omniverse.nvidia.com/5.0.0/index.html)
 [![Isaac Lab](https://img.shields.io/badge/Isaac_Lab-2.2.1-silver)](https://github.com/isaac-sim/IsaacLab/tree/v2.2.1)
@@ -25,9 +29,9 @@ Use Linux, Python 3.11 and [Isaac Lab v2.2.1](https://github.com/isaac-sim/Isaac
 
 ```bash
 conda activate isaaclab
-git clone https://github.com/KUNMLK/bilnd_depth_lab.git
+git clone https://github.com/KUNMLK/Perceptual-degradation.git
 git clone https://github.com/unitreerobotics/unitree_ros.git
-cd bilnd_depth_lab
+cd Perceptual-degradation
 export UNITREE_ROS_DIR="$(cd ../unitree_ros && pwd)"
 
 python -m pip install "rsl-rl-lib==2.3.3" tensorboard trimesh -r requirements-deploy.txt

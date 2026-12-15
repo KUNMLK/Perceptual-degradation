@@ -19,7 +19,7 @@ TERRAIN, LEVEL, SEED = "course", 5, 42
 MUJOCO_DIR = Path(os.getenv("UNITREE_MUJOCO_DIR", ROOT.parent / "unitree_mujoco")).expanduser()
 
 
-ROLES = ("blind", "teacher", "student")
+ROLES = ("blind", "teacher", "student", "prh")
 ROLE = ROLES[0]  # Overridden at startup before loading the model.
 
 
@@ -28,6 +28,8 @@ def parse_options():
     parser.add_argument("--role", type=str.lower, choices=ROLES,
                         help="Policy to run. Omit to select in the terminal.")
     parser.add_argument("--checkpoint", type=Path, help="Explicit trusted .pt or .onnx file")
+    parser.add_argument("--blind", type=Path, help="Blind PPO .pt for PRH")
+    parser.add_argument("--student", type=Path, help="Depth Student .pt for PRH")
     return parser.parse_args()
 
 
@@ -35,16 +37,17 @@ def select_role():
     print("\nG1  /  Select a policy\n"
           "  1    Blind      Proprioception only\n"
           "  2    Teacher    Proprioception + terrain heights\n"
-          "  3    Student    Proprioception + depth images\n")
+          "  3    Student    Proprioception + depth images\n"
+          "  4    PRH        Student / Blind handover\n")
     while True:
-        choice = input("Policy [1/2/3, Enter = Blind, q = quit]: ").strip().lower() or "1"
+        choice = input("Policy [1/2/3/4, Enter = Blind, q = quit]: ").strip().lower() or "1"
         if choice == "q":
             raise SystemExit(0)
         if choice in ROLES:
             return choice
-        if choice in ("1", "2", "3"):
+        if choice in ("1", "2", "3", "4"):
             return ROLES[int(choice) - 1]
-        print("Choose 1, 2, 3, blind, teacher or student.")
+        print("Choose 1, 2, 3 or 4.")
 
 
 def select_checkpoint(role, explicit):
@@ -54,8 +57,13 @@ def select_checkpoint(role, explicit):
             raise SystemExit(f"Checkpoint not found: {path}")
         return path.resolve()
 
+    if role == "prh":
+        runs = [p for p in (ROOT / "logs/prh").glob("*/prh_*.pt") if p.is_file()]
+        if runs:
+            return max(runs, key=lambda p: p.stat().st_mtime_ns).resolve()
+        raise SystemExit("Train PRH first or specify --checkpoint /path/to/prh_N.pt")
     filename = "student_3000.pt" if role == "student" else "model_4999.pt"
-    for project in (ROOT, ROOT.parent / "g1_rl_lab"):
+    for project in (ROOT, ROOT.parent / "bilnd_depth_lab", ROOT.parent / "g1_rl_lab"):
         runs = project / "logs/rsl_rl" / f"g1_{role}"
         matches = [p for p in runs.glob(f"*/{filename}") if p.is_file()]
         if matches:
@@ -85,6 +93,7 @@ class Drive:
     def reset(self):
         self.speed = 0  # tenths of m/s
         self.side = self.turn = 0
+        self.route = ""
         self.paused = True
         self.end = None
 
@@ -131,7 +140,9 @@ class Drive:
         return self.speed / 10, self.side / 10, self.turn / 10
 
     def noise_label(self):
-        effect = "Student input" if ROLE == "student" else "preview only"
+        if ROLE == "prh":
+            return "75% dropout (PRH input)" if "G" in self.views else "PRH input"
+        effect = "Student input" if ROLE in ("student", "prh") else "preview only"
         return f"depth only ({effect})" if "G" not in self.views else f"5 cm std + 15% dropout ({effect})"
 
     def panel(self):
@@ -188,7 +199,7 @@ class Perception:
         from bilnd_depth_lab.raycaster import DepthNoise, RayCaster
         self.policy = sim.rays
         self.preview = RayCaster(sim.m, sim.d, seed=SEED + 1)
-        self.noise = {False: DepthNoise(), True: DepthNoise(gaussian=.05, dropout=.15)}
+        self.noise = {False: DepthNoise(), True: DepthNoise(gaussian=0. if ROLE == "prh" else .05, dropout=.75 if ROLE == "prh" else .15)}
         self.tile = self.cache = None
         self.scan = self.rays = False
         self.hud = ""
@@ -211,7 +222,7 @@ class Perception:
                 self.preview.scan()
         self.tile = None
         if self.rays or "B" in v:
-            if stepped and ROLE == "student":
+            if stepped and ROLE in ("student", "prh"):
                 self.preview.image = self.policy.image
             else:
                 self.preview.camera()
@@ -261,6 +272,8 @@ class Dashboard:
 
         add(f"G1  /  {ROLE.upper()}  /  {TERRAIN.upper()} L{LEVEL}    {mode}", "1;96")
         auto = "ON" if drive.auto else "off"
+        if drive.route:
+            add(drive.route, "93")
         add(f"Time {data.time:5.1f}s   Video {rec:<5}   Auto {auto}")
         rule()
         detailed = "M" in drive.views
@@ -299,7 +312,7 @@ class Dashboard:
             else:
                 columns("V Grid " + on("V"), "B Depth " + on("B"))
                 columns("N Rays " + on("N"), "M HUD " + on("M"))
-            effect = drive.noise_label() if wide else ("Student" if ROLE == "student" else "preview only")
+            effect = drive.noise_label() if wide else ("Student" if ROLE in ("student", "prh") else "preview only")
             add(f"G Noise {on('G')}   {effect}", "93")
             rule()
         if wide:
@@ -524,6 +537,10 @@ def main():
     try:
         ROLE = args.role or select_role()
         path = select_checkpoint(ROLE, args.checkpoint)
+        if ROLE == "prh":
+            blind = select_checkpoint("blind", args.blind)
+            student = select_checkpoint("student", args.student)
+            print("Blind:", blind, "Student:", student)
     except (EOFError, KeyboardInterrupt):
         raise SystemExit(0)
     print(f"Policy: {ROLE.upper()}\nCheckpoint: {path}", flush=True)
@@ -537,7 +554,12 @@ def main():
     from bilnd_depth_lab.sim2sim import DT, Simulation, scene
 
     torch.set_num_threads(1)
-    actor, cfg = load_policy(ROLE, path)
+    if ROLE == "prh":
+        from bilnd_depth_lab.prh import load_pair
+        actor, cfg, _ = load_pair(blind, student, "cpu", checkpoint=path)
+        actor.heads.eval()
+    else:
+        actor, cfg = load_policy(ROLE, path)
     model = scene(MUJOCO_DIR, TERRAIN, LEVEL, SEED)
     sim = Simulation(model, cfg["joint_ids_map"], cfg, seed=SEED)
     d = sim.d
@@ -562,12 +584,21 @@ def main():
                     restore(mj, sim, initial)
                 drive.reset()
                 sensors.cache = None
+                if ROLE == "prh":
+                    actor.reset()
             sensors.prepare(drive)
             stepped = not drive.paused and not drive.end
             if stepped:
-                obs = sim.observe(ROLE, np.asarray(drive.command()))
+                obs = sim.observe("student" if ROLE == "prh" else ROLE, np.asarray(drive.command()))
                 sensors.sample(drive, True)
-                action = actor(*(torch.as_tensor(x, dtype=torch.float32)[None] for x in obs))[0].numpy()
+                inputs = [torch.as_tensor(x, dtype=torch.float32)[None] for x in obs]
+                if ROLE == "prh":
+                    act, route = actor.step(*inputs)
+                    action = act[0].numpy()
+                    branch = "Student" if route["visual"].item() else "Blind"
+                    drive.route = f"{branch}  Q={route['score'].item():.2f}  beta={route['beta'].item():.2f}"
+                else:
+                    action = actor(*inputs)[0].numpy()
                 sim.step(action)
                 x, y, z = d.qpos[:3]
                 if d.body("pelvis").xmat[8] < math.cos(.8) or z < .2:
@@ -592,6 +623,8 @@ def main():
             if stepped:
                 video.capture(d, camera, bool(drive.end))
             panel = drive.panel().splitlines()[0]
+            if drive.route:
+                panel += "\n" + drive.route
             if "G" in drive.views:
                 panel += "\nDepth noise: " + drive.noise_label()
             if sensors.hud:
