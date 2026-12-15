@@ -22,9 +22,11 @@ def main(mode):
         parser.add_argument("--max_iterations", type=int, default=5000)
         parser.add_argument("--teacher_checkpoint", type=Path)
         parser.add_argument("--resume", type=Path)
-        parser.add_argument("--checkpoint_out", type=Path, help="Write final PPO checkpoint path to this text file")
+        parser.add_argument("--checkpoint_out", type=Path, help="Write final training checkpoint path to this text file")
         parser.add_argument("--mix_steps", type=int, default=500,
                             help="Iterations to decay teacher control from 1 to 0")
+        parser.add_argument("--straight_training", action="store_true",
+                            help="Mix straight and turning commands with a heading reward")
         parser.add_argument("--no_mirror", action="store_true")
     elif mode == "play":
         parser.add_argument("--checkpoint", type=Path, required=True)
@@ -121,6 +123,10 @@ def run(mode, args, app):
         cmd.ranges.lin_vel_y = cmd.ranges.ang_vel_z = (0.0, 0.0)
         cfg.events.reset_base.params["pose_range"] = {k: (0., 0.) for k in ("x", "y", "yaw")}
         cfg.observations.policy.enable_corruption = False
+    if mode == "train" and args.straight_training:
+        from bilnd_depth_lab.mdp.commands.velocity_command import enable_straight_training
+        enable_straight_training(cfg)
+        print("Straight training: 30% zero yaw rate, 20% heading hold, 48% mixed, 2% stand")
     record = mode == "play" and args.video
     writer = None
     if record:
@@ -176,10 +182,10 @@ def run(mode, args, app):
                     env.reset()
                 runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=True)
                 final = log / f"model_{runner.current_learning_iteration}.pt"
-                if args.checkpoint_out:
-                    if not final.is_file():
-                        raise FileNotFoundError(final)
-                    args.checkpoint_out.write_text(str(final.resolve()))
+            if args.checkpoint_out:
+                if not final.is_file():
+                    raise FileNotFoundError(final)
+                args.checkpoint_out.write_text(str(final.resolve()))
             print("Saved", log.resolve(), flush=True)
             try:
                 export_bundle(role.lower(), final)
@@ -201,6 +207,10 @@ def run(mode, args, app):
             video_path = args.checkpoint.parent / f"{args.task}_{args.terrain}_level{args.level}_{datetime.now():%Y%m%d_%H%M%S_%f}.mp4"
             writer = imageio.get_writer(str(video_path), fps=round(1 / env.unwrapped.step_dt),
                                         codec="libx264", quality=8)
+        drift = None
+        if mode == "play" and args.vx is not None:
+            from bilnd_depth_lab.straight import Drift
+            drift = Drift(env.unwrapped.scene["robot"].data)
         with torch.no_grad():
             for i in range(getattr(args, "steps", 10)):
                 if not app.is_running():
@@ -212,6 +222,8 @@ def run(mode, args, app):
                 else:
                     action = p.new_zeros(len(p), 29)
                 p, reward, done, info = env.step(action)
+                if drift is not None and not drift.finished:
+                    drift.update(env.unwrapped.scene["robot"].data, bool(done[0].item()))
                 if writer is not None:
                     writer.append_data(env.unwrapped.render())
                 if mode == "play" and (i % 50 == 0 or done[0].item()):
@@ -228,6 +240,8 @@ def run(mode, args, app):
                             raise RuntimeError("Non-finite observation, action or reward")
                 if i % 100 == 0:
                     print(f"step {i} mean reward {reward.mean().item():.5f}")
+            if drift is not None:
+                print(drift.summary(env.unwrapped.step_dt), flush=True)
             if mode == "check":
                 if i != 9:
                     raise RuntimeError("Simulation closed early")

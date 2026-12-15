@@ -15,6 +15,8 @@ def main():
     parser.add_argument("--iterations", nargs=4, type=int, default=[1500, 1000, 1000, 1500])
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--no_mirror", action="store_true", help="Disable PPO augmentation and mirror loss")
+    parser.add_argument("--straight_training", action="store_true")
+    parser.add_argument("--checkpoint_out", type=Path)
     args = parser.parse_args()
     if min(args.iterations) < 1 or args.num_envs < 1:
         parser.error("Positive environment count and stage lengths required")
@@ -27,6 +29,8 @@ def main():
                    "--num_envs", str(args.num_envs), "--seed", str(args.seed),
                    "--device", args.device, "--terrain", terrain, "--max_iterations",
                    str(count), "--checkpoint_out", str(output)]
+            if args.straight_training:
+                cmd.append("--straight_training")
             if args.no_mirror:
                 cmd.append("--no_mirror")
             if previous:
@@ -37,6 +41,8 @@ def main():
             if not previous.is_file():
                 raise FileNotFoundError(previous)
             print("Finished", terrain, previous, flush=True)
+        if args.checkpoint_out:
+            args.checkpoint_out.write_text(str(previous.resolve()))
 
 
 if __name__ == "__main__":

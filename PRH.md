@@ -73,3 +73,22 @@ python -m unittest discover -s tests -v
 ```
 
 第一个命令使用随机策略和模拟批量环境检查训练及权重回读。第二个命令还需要 README 列出的导出依赖和两套机器人资产才能运行全部测试。
+
+## 直行训练实验
+
+激活 isaaclab 后运行 `bash scripts/train_straight.sh smoke` 检查四阶段、蒸馏和回放能否串通。用 `bash scripts/train_straight.sh train` 从头训练 Blind 和 Teacher 各 5000 轮，再用新 Teacher 蒸馏 Student 3000 轮。可用 SEED、PPO_ENVS、DEPTH_ENVS 指定种子和并行数。每次单独创建 logs/straight 下的目录，三个 txt 文件指向真实权重，drift.txt 保存平地结果。原 checkpoints 链接不变。
+
+单独执行 train.py 或 train_staged.py 时传入 `--straight_training` 启用。每个 10 秒指令段有 30% 概率固定零横移和零转速，20% 概率零横移并用段首朝向作为目标，转速为 0.5 倍包裹后的角误差，限幅 ±0.3 rad/s。两类均在 0.3–0.8 m/s 采样。另有 48% 常规速度指令和 2% 站立。PPO 偏航速度奖励权重为 2，两个直行分组额外奖励 0.5 exp(−(航向误差/15°)²)。Student 仅模仿 Teacher，沿用同样的指令采样。保留原有镜像机制和观测尺寸，未添加绝对航向输入。
+
+平地 play.py 传入 --vx 后始终使用零转速、零横移，不加航向反馈。Drift 只记录环境 0 首回合重置前的位移、累计偏航及最大绝对偏差。正式脚本用 999 步避开 20 秒超时重置。用相同种子和指令对照旧权重，同时检查时间、前进距离、偏航和横移，避免把停步当成改善。训练种子和评估种子应分别记录，正式比较还需独立种子和转向测试。
+
+确认基策略效果后，设置 RUN 为脚本打印的正式结果目录，在已配置 Isaac Lab 的终端执行：
+
+```bash
+export BLIND="$(cat "$RUN/Blind.txt")"
+export STUDENT="$(cat "$RUN/Student.txt")"
+python scripts/rsl_rl/train_prh.py --task G1-Depth-Student-Velocity-v0 \
+    --blind "$BLIND" --student "$STUDENT" --headless --num_envs 64 --max_iterations 500 --seed 42
+```
+
+新基策略需要配套训练 PRH。旧 PRH 仅用于原有权重组合。
