@@ -92,6 +92,20 @@ class Transfer(unittest.TestCase):
         _, after = robot.observe("student", [.5, 0, 0])
         np.testing.assert_array_equal(after, obs)
 
+    def test_flat_depth_translation_invariance(self):
+        s = self.sim
+        robot = s.Simulation(self.flat, s.ISAAC_TO_SDK)
+        ref = robot.rays.camera()
+        self.assertTrue(ref.valid.any())
+        for x, y in [(5.9, 0), (6., 0), (7., 0), (0, -12.), (20., 3.)]:
+            with self.subTest(x=x, y=y):
+                robot.d.qpos[:2] = (x, y)
+                mj.mj_forward(self.flat, robot.d)
+                image = robot.rays.camera()
+                np.testing.assert_array_equal(image.valid, ref.valid)
+                np.testing.assert_allclose(image.depth, ref.depth, atol=1e-9)
+                self.assertLessEqual(image.depth.max(), 3.)
+
     def test_noisy_depth(self):
         from bilnd_depth_lab.raycaster import DepthNoise
         s = self.sim

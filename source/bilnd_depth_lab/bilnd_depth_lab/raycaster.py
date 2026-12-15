@@ -76,8 +76,10 @@ class RayCaster:
         directions = RAYS @ rotation.T
         distances = np.empty(len(RAYS))
         ids = np.empty(len(RAYS), dtype=np.int32)
+        # A finite geometry cutoff can cull an infinite plane far from its
+        # origin. Enforce the sensor's 3 m axial range on actual hits below.
         mj.mj_multiRay(self.model, self.data, origin, directions.ravel(), GROUND, True, -1,
-                       ids, distances, None, len(RAYS), 6.)
+                       ids, distances, None, len(RAYS), mj.mjMAXVAL)
         axial = distances * FORWARD
         valid = (ids >= 0) & (axial >= 0) & (axial <= 3.)
         clean = np.where(valid, axial, 3.).reshape(38, 64)

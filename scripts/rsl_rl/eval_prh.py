@@ -29,18 +29,25 @@ def evaluate(args):
     with (folder / "summary.csv").open("w", newline="") as summary:
         report = csv.writer(summary)
         report.writerow(["mode", "status", "steps", "x_m", "switches", "switch_jump_mean",
-                         "jump_mean", "vx_rmse", "bad_frame_recall", "clean_false_alarm"])
+                         "jump_mean", "vx_rmse", "bad_frame_recall", "clean_false_alarm",
+                         "y_end_m", "yaw_change_deg", "vy_heading_rms", "min_valid_fraction"])
         for mode in args.modes:
             ctrl.reset()
             ctrl.mode = mode
             sim = Simulation(model, cfg["joint_ids_map"], cfg, seed=args.seed)
             faults = Faults(args.seed, "cpu")
             status = "limit"
+            r0 = sim.d.body("pelvis").xmat
+            previous_yaw = math.atan2(r0[3], r0[0])
+            heading_change = 0.
+            min_valid = 1.
+            lateral_sq = 0.
             jumps, switches, errors, bad, alarms = [], [], [], [], []
             with (folder / f"{mode}.csv").open("w", newline="") as stream:
                 log = csv.writer(stream)
                 log.writerow(["step", "fault", "label_quality", "score", "branch", "switch", "beta",
-                              "action_jump_l2", "x_m", "y_m", "vx_heading", "vx_cmd"])
+                              "action_jump_l2", "x_m", "y_m", "vx_heading", "vx_cmd",
+                              "vy_heading", "yaw_deg", "yaw_rate_rad_s", "valid_fraction_pre_fault"])
                 for i in range(args.steps):
                     p, clean = sim.observe("student", [args.vx, 0., 0.])
                     active = args.start <= i < args.start + args.duration
@@ -54,6 +61,13 @@ def evaluate(args):
                     r = d.body("pelvis").xmat
                     yaw = math.atan2(r[3], r[0])
                     vx = math.cos(yaw)*d.qvel[0] + math.sin(yaw)*d.qvel[1]
+                    vy = -math.sin(yaw)*d.qvel[0] + math.cos(yaw)*d.qvel[1]
+                    delta = math.remainder(yaw - previous_yaw, 2 * math.pi)
+                    heading_change += delta
+                    previous_yaw = yaw
+                    lateral_sq += vy**2
+                    valid = float(sim.rays.image.valid.mean())
+                    min_valid = min(min_valid, valid)
                     errors.append((vx - args.vx)**2)
                     jump = out["jump"].item()
                     if i:
@@ -66,7 +80,8 @@ def evaluate(args):
                     elif kind == 0:
                         alarms.append(score < .6)
                     log.writerow([i, FAULTS[kind], q, score, "student" if out["visual"].item() else "blind",
-                                  int(out["switched"].item()), out["beta"].item(), jump, x, y, vx, args.vx])
+                                  int(out["switched"].item()), out["beta"].item(), jump, x, y, vx, args.vx,
+                                  vy, math.degrees(yaw), delta / cfg["step_dt"], valid])
                     result = course.result(x, y, z) if args.terrain == "course" else None
                     if z < .2 or r[8] < math.cos(.8):
                         status = "fall"
@@ -77,9 +92,12 @@ def evaluate(args):
             def mean(seq):
                 return float(np.mean(seq)) if seq else ""
             report.writerow([mode, status, i+1, x, len(switches), mean(switches), mean(jumps),
-                             math.sqrt(mean(errors)), mean(bad), mean(alarms)])
+                             math.sqrt(mean(errors)), mean(bad), mean(alarms), y, math.degrees(heading_change),
+                             math.sqrt(lateral_sq/(i+1)), min_valid])
             summary.flush()
-            print(f"{mode:12} {status:12} x={x:.2f} m   switches={len(switches)}")
+            print(f"{mode:12} {status:12} x={x:.2f} m   switches={len(switches)} "
+                  f"y={y:+.2f} m  yaw_change={math.degrees(heading_change):+.1f} deg  "
+                  f"min_depth_valid={min_valid:.1%}")
 
 
 if __name__ == "__main__":
