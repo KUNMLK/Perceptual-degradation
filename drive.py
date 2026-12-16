@@ -30,7 +30,13 @@ def parse_options():
     parser.add_argument("--checkpoint", type=Path, help="Explicit trusted .pt or .onnx file")
     parser.add_argument("--blind", type=Path, help="Blind PPO .pt for PRH")
     parser.add_argument("--student", type=Path, help="Depth Student .pt for PRH")
-    return parser.parse_args()
+    parser.add_argument("--handover", choices=("one_way", "two_way"),
+                        help="PRH v3 adapter on Blind entry only or both directions")
+    parser.add_argument("--handover_steps", type=int, help="PRH v3 adapter duration (default 15)")
+    args = parser.parse_args()
+    if args.handover_steps is not None and args.handover_steps < 1:
+        parser.error("--handover_steps must be positive")
+    return args
 
 
 def select_role():
@@ -89,12 +95,16 @@ class Drive:
         self.keys = SimpleQueue()
         self.views = {'M'}
         self.auto = False
+        self.selected = 1
+        self.strength = {1: 75, 2: 75, 3: 20}  # percent, percent, cm
+        self.handover = ""
         self.reset()
 
     def reset(self):
         self.speed = 0  # tenths of m/s
         self.side = self.turn = 0
         self.route = ""
+        self.switches = 0
         self.paused = True
         self.end = None
 
@@ -108,7 +118,16 @@ class Drive:
                 k = self.keys.get_nowait()
             except Empty:
                 return False
-            if k in "VBNMG":
+            if k in "012345":
+                if k == "0":
+                    self.views.discard("G")
+                else:
+                    self.selected = int(k)
+                    self.views.add("G")
+            elif k in "+=-" and self.selected in self.strength:
+                value = self.strength[self.selected] + (-5 if k == "-" else 5)
+                self.strength[self.selected] = max(0, min(100, value))
+            elif k in "VBNMG":
                 self.views.symmetric_difference_update({k})
             elif k == "T":
                 self.auto = not self.auto
@@ -140,11 +159,26 @@ class Drive:
         # Integer tenths avoid residual commands after opposite key presses.
         return self.speed / 10, self.side / 10, self.turn / 10
 
+    @property
+    def fault(self):
+        return self.selected if "G" in self.views else 0
+
     def noise_label(self):
-        if ROLE == "prh":
-            return "75% dropout (PRH input)" if "G" in self.views else "PRH input"
-        effect = "Student input" if ROLE in ("student", "prh") else "preview only"
-        return f"depth only ({effect})" if "G" not in self.views else f"5 cm std + 15% dropout ({effect})"
+        i = self.selected
+        name = ("Clean", "Dropout", "Occlusion", "Gaussian", "Freeze", "Blackout")[i]
+        if i in self.strength:
+            name += f" {self.strength[i]}" + ("cm std" if i == 3 else "%")
+        return name if self.fault else f"Clean (G: {name})"
+
+    def report(self, actor, route):
+        from bilnd_depth_lab.prh import STEPS
+        branch = "Student" if route["visual"].item() else "Blind"
+        self.switches += int(route["switched"].item())
+        age = int(actor.age.item())
+        cache = actor.keep if hasattr(actor, "keep") else actor.token
+        token = f"{age}/{STEPS}" if age <= STEPS and cache.any().item() else "empty"
+        self.route = (f"{branch} Q={route['score'].item():.3f} beta={route['beta'].item():.2f}"
+                      f"  Token age {token}  Switches {self.switches}")
 
     def panel(self):
         state = self.end or ("PAUSED" if self.paused else "RUN")
@@ -177,7 +211,7 @@ def telemetry(d):
             f"Roll {roll:+.1f}  Pitch {pitch:+.1f}  Yaw {yaw:+.1f} deg  z {d.qpos[2]:.2f} m")
 
 
-def depth_tile(sample, noisy):
+def depth_tile(sample, label):
     import numpy as np
     from PIL import Image, ImageDraw
 
@@ -189,30 +223,48 @@ def depth_tile(sample, noisy):
     rgb[sample.lost] = 0
     tile = Image.new("RGB", (264, 178), "#101923")
     tile.paste(Image.fromarray(rgb.astype("uint8")).resize((256, 152), 0), (4, 22))
-    ImageDraw.Draw(tile).text((6, 3), "DEPTH  0-3 m    " + ("NOISY" if noisy else "CLEAN"),
+    ImageDraw.Draw(tile).text((6, 3), "DEPTH  0-3 m    " + label,
                               fill="white")
     return np.asarray(tile)
 
 
+class DepthStream:
+    """Apply the same three-frame corruption history as eval_prh --profile varied."""
+    def __init__(self):
+        from bilnd_depth_lab.prh_v2 import Bursts
+        self.source = Bursts(SEED, "cpu")
+        self.last = None
+
+    def apply(self, image, drive):
+        import torch
+        from dataclasses import replace
+        d = drive.strength
+        params = torch.tensor([[d[1]/100, d[3]/100, d[2]/100, .5]])
+        clean = torch.as_tensor(image.depth / 3, dtype=torch.float32).reshape(1, -1).repeat(1, 3)
+        stack, _ = self.source.apply(clean, torch.tensor([drive.fault]),
+                                     torch.tensor([self.last is None]), params=params,
+                                     valid=torch.as_tensor(image.valid))
+        depth = stack[0, -38*64:].reshape(38, 64).numpy() * 3
+        # Keep the validity mask of the held frame during freeze.
+        valid = self.last.valid if drive.fault == 4 and self.last is not None else image.valid
+        self.last = replace(image, depth=depth, valid=valid, lost=depth == 0)
+        return stack
+
+
 class Perception:
-    """Reuse policy observations. Preview samples have their own random stream."""
     def __init__(self, sim):
-        from bilnd_depth_lab.raycaster import DepthNoise, RayCaster
+        from bilnd_depth_lab.raycaster import RayCaster
         self.policy = sim.rays
         self.preview = RayCaster(sim.m, sim.d, seed=SEED + 1)
-        self.noise = {False: DepthNoise(), True: DepthNoise(gaussian=0. if ROLE == "prh" else .05, dropout=.75 if ROLE == "prh" else .15)}
+        self.stream = DepthStream()
         self.tile = self.cache = None
         self.scan = self.rays = False
         self.hud = ""
 
-    def prepare(self, drive):
-        # Called before sim.observe, independently of which overlays are visible.
-        self.policy.noise = self.preview.noise = self.noise["G" in drive.views]
-
     def sample(self, drive, stepped):
         v = drive.views
         self.scan, self.rays = "V" in v, "N" in v
-        key = (self.preview.data.time, frozenset(v))
+        key = (self.preview.data.time, frozenset(v), drive.noise_label())
         if not stepped and key == self.cache:
             return
         self.cache = key
@@ -222,13 +274,22 @@ class Perception:
             else:
                 self.preview.scan()
         self.tile = None
-        if self.rays or "B" in v:
-            if stepped and ROLE in ("student", "prh"):
-                self.preview.image = self.policy.image
-            else:
-                self.preview.camera()
-            if "B" in v:
-                self.tile = depth_tile(self.preview.image, "G" in v)
+        visual = ROLE in ("student", "prh")
+        stack = None
+        if stepped and visual:
+            # Advance exactly once per policy tick, even with all overlays hidden.
+            stack = self.stream.apply(self.policy.image, drive)
+            self.preview.image = self.stream.last
+        elif self.rays or "B" in v:
+            raw = self.preview.camera()
+            # Paused previews must not advance the RNG, freeze buffer or input history.
+            stream = self.stream if stepped else copy.deepcopy(self.stream)
+            stream.apply(raw, drive)
+            self.preview.image = stream.last
+        if "B" in v:
+            label = drive.noise_label() if drive.fault else "Clean"
+            self.tile = depth_tile(self.preview.image, label)
+        return stack
 
     def markers(self, scene):
         self.preview.draw(scene, self.scan, self.rays)
@@ -238,9 +299,9 @@ class Perception:
             frame[12:190, -276:-12] = self.tile
         if self.hud:
             from PIL import Image, ImageDraw
-            bar = Image.new("RGB", (390, 64), "#101923")
+            bar = Image.new("RGB", (416, 96), "#101923")
             ImageDraw.Draw(bar).multiline_text((6, 4), self.hud, fill="white")
-            frame[12:76, 12:402] = bar
+            frame[12:108, 12:428] = bar
 
 
 class Dashboard:
@@ -273,8 +334,12 @@ class Dashboard:
 
         add(f"G1  /  {ROLE.upper()}  /  {TERRAIN.upper()} L{LEVEL}    {mode}", "1;96")
         auto = "ON" if drive.auto else "off"
+        if drive.handover:
+            add(drive.handover, "96")
         if drive.route:
             add(drive.route, "93")
+        effect = "input" if ROLE in ("student", "prh") else "preview only"
+        add(f"{drive.noise_label()}  [{effect}]", "93")
         add(f"Time {data.time:5.1f}s   Video {rec:<5}   Auto {auto}")
         rule()
         detailed = "M" in drive.views
@@ -298,7 +363,7 @@ class Dashboard:
         if height <= 11:
             add("Space stop   R reset   Ctrl+C exit", "93")
             return rows[:max(1, height-1)]
-        if detailed and height >= 20:
+        if detailed and height >= (25 if wide else 28):
             roll, pitch, yaw = actual[3:]
             if wide:
                 columns(f"Roll {roll:+.1f} deg", f"Pitch {pitch:+.1f} deg",
@@ -313,8 +378,8 @@ class Dashboard:
             else:
                 columns("V Grid " + on("V"), "B Depth " + on("B"))
                 columns("N Rays " + on("N"), "M HUD " + on("M"))
-            effect = drive.noise_label() if wide else ("Student" if ROLE in ("student", "prh") else "preview only")
-            add(f"G Noise {on('G')}   {effect}", "93")
+            add("0 Clean  1 Dropout  2 Occlusion  3 Noise  4 Freeze  5 Blackout")
+            add("G Toggle fault   +/- Strength")
             rule()
         if wide:
             columns("W/S  Forward +/-", "A/D  Lateral +/-", "Q/E  Yaw rate +/-")
@@ -330,7 +395,9 @@ class Dashboard:
             add("P Pause   R Reset   T Auto reset")
             add("Space Stop all     Ctrl+C Exit", "1;96")
         if len(rows) >= height:
-            rows = rows[:8]
+            rows = rows[:6]
+            add("0 Clean  1 Drop  2 Mask  3 Noise  4 Freeze  5 Blackout")
+            add("G Toggle  +/- Strength  B Depth  P Pause")
             add("W/S Vx      A/D Vy      Q/E yaw")
             add("Z zero Vx   X zero Vy   C zero yaw")
             add("Space Stop all     Ctrl+C Exit", "1;96")
@@ -340,7 +407,7 @@ class Dashboard:
         import shutil
         now = time.monotonic()
         size = shutil.get_terminal_size()
-        state = (drive.panel(), frozenset(drive.views), video.enabled, bool(video.encoder), size)
+        state = (drive.panel(), drive.noise_label(), frozenset(drive.views), video.enabled, bool(video.encoder), size)
         if self.state == state and (not self.ansi or now - self.last < .2):
             return
         self.state, self.last = state, now
@@ -537,6 +604,9 @@ def main():
         raise SystemExit("Run python drive.py in an interactive Linux or macOS terminal (SSH: use ssh -t).")
     try:
         ROLE = args.role or select_role()
+        custom = args.handover is not None or args.handover_steps is not None
+        if custom and ROLE != "prh":
+            raise SystemExit("Handover settings require --role prh")
         path = select_checkpoint(ROLE, args.checkpoint)
         if ROLE == "prh":
             blind = select_checkpoint("blind", args.blind)
@@ -560,6 +630,15 @@ def main():
         actor, cfg, _ = load_pair(blind, student, "cpu", checkpoint=path)
         print(f"PRH {actor.version} | {path}")
         actor.heads.eval()
+        if custom and actor.version != "v3":
+            raise SystemExit("Handover settings require a PRH v3 checkpoint")
+        if actor.version == "v3":
+            if args.handover == "two_way" and actor.off("one_way"):
+                raise SystemExit("This checkpoint disables handover on restoration")
+            if args.handover == "one_way":
+                actor.mode = "one_way"
+            if args.handover_steps is not None:
+                actor.handover_steps = args.handover_steps
     else:
         actor, cfg = load_policy(ROLE, path)
     model = scene(MUJOCO_DIR, TERRAIN, LEVEL, SEED)
@@ -568,6 +647,9 @@ def main():
     initial = mj.MjData(model)
     mj.mj_copyData(initial, model, d)
     drive = Drive()
+    if ROLE == "prh" and actor.version == "v3":
+        direction = "one_way" if actor.off("one_way") else "two_way"
+        drive.handover = f"PRH v3   {direction}   {actor.handover_steps} steps"
     sensors = Perception(sim)
     dashboard = Dashboard()
     with Recording(mj, model).session() as video, torch.inference_mode(), mujoco.viewer.launch_passive(
@@ -585,20 +667,21 @@ def main():
                 with viewer.lock():
                     restore(mj, sim, initial)
                 drive.reset()
-                sensors.cache = None
+                sensors = Perception(sim)
+                video.overlays = sensors
                 if ROLE == "prh":
                     actor.reset()
-            sensors.prepare(drive)
             stepped = not drive.paused and not drive.end
             if stepped:
                 obs = sim.observe("student" if ROLE == "prh" else ROLE, np.asarray(drive.command()))
-                sensors.sample(drive, True)
-                inputs = [torch.as_tensor(x, dtype=torch.float32)[None] for x in obs]
+                stack = sensors.sample(drive, True)
+                inputs = [torch.as_tensor(obs[0], dtype=torch.float32)[None]]
+                if stack is not None:
+                    inputs.append(stack)
                 if ROLE == "prh":
                     act, route = actor.step(*inputs)
                     action = act[0].numpy()
-                    branch = "Student" if route["visual"].item() else "Blind"
-                    drive.route = f"{branch}  Q={route['score'].item():.2f}  beta={route['beta'].item():.2f}"
+                    drive.report(actor, route)
                 else:
                     action = actor(*inputs)[0].numpy()
                 sim.step(action)
@@ -609,7 +692,12 @@ def main():
                     drive.end = course.result(x, y, z)
             else:
                 sensors.sample(drive, False)
-            sensors.hud = (drive.panel().splitlines()[1] + "\n" + telemetry(d)) if "M" in drive.views else ""
+            fault = drive.noise_label() + ("" if ROLE in ("student", "prh") else " (preview only)")
+            status = ROLE.upper() + " | " + fault
+            if drive.route:
+                status += "\n" + drive.route
+            details = drive.panel().splitlines()[1] + "\n" + telemetry(d) if "M" in drive.views else ""
+            sensors.hud = status + "\n" + details if details else ""
             with viewer.lock():
                 viewer.cam.lookat[:] = d.qpos[:3] + [.6, 0., -.15]
                 viewer.user_scn.ngeom = 0
@@ -624,13 +712,7 @@ def main():
                 last_tile = sensors.tile
             if stepped:
                 video.capture(d, camera, bool(drive.end))
-            panel = drive.panel().splitlines()[0]
-            if drive.route:
-                panel += "\n" + drive.route
-            if "G" in drive.views:
-                panel += "\nDepth noise: " + drive.noise_label()
-            if sensors.hud:
-                panel += "\n" + sensors.hud
+            panel = drive.panel().splitlines()[0] + "\n" + (sensors.hud or status)
             if panel != previous:
                 viewer.set_texts((mj.mjtFont.mjFONT_NORMAL, None, panel, ""))
                 previous = panel

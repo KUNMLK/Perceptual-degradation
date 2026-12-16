@@ -60,6 +60,7 @@ class ControllerV3(Controller):
         super().__init__(blind, student, heads)
         if mode not in MODES_V3 or set(disabled) - set(OPTIONS):
             raise ValueError("Invalid v3 configuration")
+        self.handover_steps = STEPS  # Independent of token lifetime.
         self.mode, self.scale, self.disabled = mode, scale, tuple(disabled)
 
     def off(self, key):
@@ -132,10 +133,10 @@ class ControllerV3(Controller):
             visual = visual | probe
         switched = self.valid & (visual != self.visual)
         start = switched & (~visual | (not self.off("one_way")))
-        self.remaining = torch.where(switched, start.float() * STEPS, self.remaining)
+        self.remaining = torch.where(switched, start.float() * self.handover_steps, self.remaining)
         if self.mode in ("blind", "student", "hard", "hysteresis"):
             self.remaining.zero_()
-        beta = self.remaining / STEPS
+        beta = self.remaining / self.handover_steps
         # Retain the pre-switch grid, recompute attention so handover gradients reach
         # selector and projection. Do not overwrite it with damaged or recovering frames.
         update = visual & (gate >= HIGH) & (beta == 0) & (pixel >= .5)

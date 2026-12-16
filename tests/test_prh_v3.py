@@ -87,6 +87,17 @@ class Tests(unittest.TestCase):
         self.assertFalse(out["beta"].any())
         torch.testing.assert_close(a, self.c.student(self.p, self.d))
 
+    def test_interactive_window(self):
+        self.c.handover_steps = 30
+        self.c.mode = "one_way"
+        self.tick(True)
+        for i in range(16):
+            _, out = self.tick(False)
+            self.assertAlmostEqual(out["beta"][0].item(), 1 - i/30, places=6)
+        self.assertFalse(self.c.cache.any())
+        _, out = self.tick(True)
+        self.assertFalse(out["beta"].any())
+
     def test_handover_gradient(self):
         self.tick(True)
         _, out = self.tick(False, supervision=torch.ones(2, 1, 5, 8), reference=torch.rand(2, 29))
