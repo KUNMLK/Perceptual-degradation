@@ -90,6 +90,8 @@ def score(trace, horizon):
 def forced(ctrl, prop, depth, previous, token, j, duration, window):
     # Oracle timing for a controlled adapter ablation only. Never used for the primary costs.
     visual = j >= duration
+    if isinstance(window, tuple):
+        window = window[1] if visual else window[0]
     elapsed = j-duration if visual else j
     beta = max(0., 1.-elapsed/window) if window else 0.
     base = ctrl.student(prop, depth) if visual else ctrl.blind(prop)
@@ -209,7 +211,7 @@ def paired(site, sim, ctrl, burst, cmd, params, args, output):
 
 
 @torch.inference_mode()
-def run(args):
+def run(args, evaluator=None):
     torch.set_num_threads(1)
     files = [p for p in args.batch.glob("*/run.json") if json.loads(p.read_text())["fault"] == "clean"]
     if len(files) != 1:
@@ -235,7 +237,8 @@ def run(args):
                 mujoco=mj.__version__, cost="mean capped tracking error + failure")
     (output/"run.json").write_text(json.dumps(meta, default=str, indent=2))
     print("Results:", output.resolve(), flush=True)
-    print("Site       Fault         H   Clean Damaged   Blind     PRH  dVision   B-Gain   P-Gain  Bstep")
+    if evaluator is None:
+        print("Site       Fault         H   Clean Damaged   Blind     PRH  dVision   B-Gain   P-Gain  Bstep")
     comparisons, summaries = [], []
     pending = list(args.sites)
     for step in range(cfg["steps"]):
@@ -247,12 +250,12 @@ def run(args):
             if reached:
                 if step < 1:
                     raise ValueError("Need a non-empty clean prefix for freeze and history")
-                a, b = paired(site, sim, ctrl, burst, cmd, params, args, output)
+                a, b = (evaluator or paired)(site, sim, ctrl, burst, cmd, params, args, output)
                 comparisons.extend(a)
                 summaries.extend(b)
                 save(output/"comparison.csv", comparisons)
                 save(output/"branches.csv", summaries)
-                pairs = handover_pairs(summaries)
+                pairs = handover_pairs(summaries) if evaluator is None else []
                 save(output/"handover.csv", pairs)
                 if pairs and not any(r["token_steps"] for r in pairs if r["site"] == site):
                     print(f"{site}: no active token. Token gain left blank.")
