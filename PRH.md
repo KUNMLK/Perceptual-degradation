@@ -1,3 +1,42 @@
+## PRH v2 实验
+
+v1 仍是 train_prh.py 的默认版本。使用下列脚本显式选择 v2。它优先读环境变量 RUN，否则选择最近生成 Student.txt 的 logs/straight/train-* 目录。先核对打印的两个文件。若需指定批次，设置 RUN 为该目录。训练冻结 Blind 和 Student，Teacher 不参与。每次训练单独保存权重，指向最新短测和正式权重的文件分别是 RUN 下的 prh_v2_smoke.txt 和 prh_v2_train.txt。
+
+```bash
+conda activate isaaclab
+bash scripts/prh_v2.sh smoke && bash scripts/prh_v2.sh train
+# 另一个终端可查看训练指标
+tensorboard --logdir logs/prh_v2 --port 6006
+```
+
+短测 8 环境 2 轮。正式默认 NUM_ENVS=64、ITERS=500、SEED=42、ACTION_SCALE=10。每轮 24 步。日志在 logs/prh_v2。检查 PRH/action_mae、pixel_mae、switch_rate、handover_fraction、adapter_loss 以及 teacher_gate。若一直没有交接样本，adapter_loss=0 无法说明已经学好。先在验证集标定 scale 和阈值，再固定参数进行多种子测试。
+
+### 模型与监督
+
+- 局部 5×8 可靠性图输入三帧深度及相邻帧绝对差。局部标签统计未缺失且绝对误差小于 0.18 m 的像素比例。
+- 全局分支输入本体历史、Student CNN 池化特征、局部可靠性、零值比例和两次帧差。训练目标为 exp(−ACTION_SCALE × MSE)，MSE 在同一状态下对比干净和退化三帧对应的 29 维 Student 原始动作。该目标衡量动作敏感性，不能直接解释为成功概率或 Blind 的相对优势。推理仅使用退化观测和本体状态。
+- 前约三分之一迭代用动作标签控制路由，此后用预测分数。滞回阈值 0.45 / 0.75。切换到 Blind 时，可靠区域的 32 维视觉摘要最多保留 15 步。1×1 卷积学习空间权重，用干净特征的可靠区域摘要监督。缓存跨步截断梯度。适配器拟合有界残差并惩罚动作跳变，15 步内衰减。恢复 Student 时直接切换。
+- 每个环境随机交替 15–100 步正常观测与 5–150 步退化。五类故障等概率采样。像素丢失率一半在 0.5%–10%，一半在 10%–100%。高斯噪声标准差 0.01–0.5 m。随机位置的竖直遮挡条宽度为图宽的 5%–90%（取整）。冻结复用上一次观测，全黑将整帧清零。只有最新帧被修改。Isaac Lab 以深度小于 3 m 近似有效射线，MuJoCo 使用真实命中掩码。
+
+### MuJoCo 配对评估
+
+```bash
+conda activate mujoco
+bash scripts/prh_v2.sh eval
+# 从第一帧起持续退化，便于与旧的持续退化实验比较
+LEVEL=3 START=0 DURATION=2200 DROPOUT=0.05 NOISE_M=0.2 bash scripts/prh_v2.sh eval
+```
+
+默认读取同批次正式权重，可设置 PRH_V2 指定 .pt。默认 Level 5、0.5 m/s、2200 步上限、100 步后退化 75 步。测试 clean、dropout、occlusion、noise、freeze、blackout，每组运行七种模式。blind 和 student 为固定策略，hard 为 0.6 单阈值，hysteresis 为无适配器的双阈值，pixel 用局部均值驱动完整交接，no_token 将缓存输入置零，prh 为完整 v2。no_token 是推理时消融。相同 seed 只保证初始设置及随机序列匹配，不保证不同动作产生相同后续观测。
+
+输出 logs/prh_v2_eval/时间戳/{run.json,summary.csv,各模式.csv}。逐帧 score 是实际路由分数，pixel_score 是局部平均，action_score 是全局预测，action_target 在决策后用仿真干净图计算，仅用于评价。bad_frame_recall 按各自目标小于 0.6 统计，跨分数类型不要直接比较。重点比较通关、摔倒位置、切换次数、跳变和恢复轨迹。评估同一故障下的 v1 和 v2 时，用相同基础权重分别训练，并在 eval_prh.py 显式传 --profile varied 和相同故障参数。v1 默认仍使用 legacy 退化。两版本均校验基础权重哈希。
+
+交互测试可在 mujoco 环境显式指定同一批次的三个文件：
+
+```bash
+python drive.py --role prh --blind "$(cat "$RUN/Blind.txt")" --student "$(cat "$RUN/Student.txt")" --checkpoint "$(cat "$RUN/prh_v2_train.txt")"
+```
+
 # G1 感知退化与双策略交接实验
 
 基线来自 [bilnd_depth_lab 的 e2de551](https://github.com/KUNMLK/bilnd_depth_lab/tree/e2de551b0cd3117d4d6f0b1ee535f7bc9055083b)。新仓库保留原 Python 包名和任务名。实验代码面向仿真。阈值、损失权重和故障强度都是待验证的起始值，仓库不包含训练好的权重或性能结论。

@@ -15,6 +15,9 @@ def main(mode):
     parser.add_argument("--level", type=int, choices=range(9), help="Fixed terrain row for check/play")
     parser.add_argument("--seed", type=int, default=42)
     if mode == "prh":
+        parser.add_argument("--checkpoint_out", type=Path)
+        parser.add_argument("--prh_version", choices=("v1", "v2"), default="v1")
+        parser.add_argument("--action_scale", type=float, default=10., help="v2 exp(-scale * action MSE)")
         parser.add_argument("--blind", type=Path, required=True)
         parser.add_argument("--student", type=Path, required=True)
         parser.add_argument("--max_iterations", type=int, default=500)
@@ -148,10 +151,16 @@ def run(mode, args, app):
             raise ValueError("Expected three 38x64 frames")
         if mode == "prh":
             from bilnd_depth_lab.prh import train
-            log = Path("logs/prh") / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+            log = Path("logs/prh_v2" if args.prh_version == "v2" else "logs/prh") / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
             log.mkdir(parents=True)
             (log / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
-            return train(env, args, log)
+            train(env, args, log)
+            if args.checkpoint_out:
+                final = log / f"prh_{args.max_iterations}.pt"
+                if not final.is_file():
+                    raise FileNotFoundError(final)
+                args.checkpoint_out.write_text(str(final.resolve()))
+            return
         if mode == "train":
             log = Path("logs/rsl_rl") / ("g1_" + role.lower()) / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
             log.mkdir(parents=True)

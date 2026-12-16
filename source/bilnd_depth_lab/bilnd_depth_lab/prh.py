@@ -139,7 +139,7 @@ def compatible(a, b):
     return a == b
 
 
-def load_pair(blind_file, student_file, device, mode="prh", checkpoint=None):
+def load_pair(blind_file, student_file, device, mode="prh", checkpoint=None, *, version="v1", scale=10.):
     from .deployment import load_policy, digest
     if any(p.suffix.lower() != ".pt" for p in (blind_file, student_file)):
         raise ValueError("PRH requires Blind and Student .pt checkpoints for CNN feature access")
@@ -149,14 +149,25 @@ def load_pair(blind_file, student_file, device, mode="prh", checkpoint=None):
                   "stiffness", "damping", "effort_limit"):
         if not compatible(bc[field], sc[field]):
             raise ValueError(f"Blind and Student deployment mismatch: {field}")
-    heads = Heads().to(device)
     identity = [digest(blind_file), digest(student_file)]
     if checkpoint:
         ck = torch.load(checkpoint, map_location=device, weights_only=True)
         if ck["actors"] != identity or ck["joints"] != sc["joint_names"]:
             raise ValueError("PRH was trained with a different actor pair or joint order")
-        heads.load_state_dict(ck["heads"])
-    ctrl = Controller(blind.to(device), student.to(device), heads, mode)
+        version = ck.get("version", "v1")
+        scale = ck.get("action_scale", scale)
+    if version == "v2":
+        from .prh_v2 import ControllerV2, HeadsV2
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("Invalid action reliability scale")
+        ctrl = ControllerV2(blind.to(device), student.to(device), HeadsV2().to(device), mode, scale)
+    elif version == "v1":
+        ctrl = Controller(blind.to(device), student.to(device), Heads().to(device), mode)
+    else:
+        raise ValueError(f"Unknown PRH version: {version}")
+    ctrl.version = version
+    if checkpoint:
+        ctrl.heads.load_state_dict(ck["heads"])
     return ctrl, sc, identity
 
 
@@ -164,12 +175,19 @@ def train(env, args, log):
     from torch.utils.tensorboard import SummaryWriter
     torch.manual_seed(args.seed)
     device = env.device
-    ctrl, cfg, identity = load_pair(args.blind, args.student, device)
+    version = getattr(args, "prh_version", "v1")
+    v2 = version == "v2"
+    ctrl, cfg, identity = load_pair(args.blind, args.student, device, version=version,
+                                    scale=getattr(args, "action_scale", 10.))
     if cfg["joint_names"] != list(env.unwrapped.scene["robot"].joint_names):
         raise ValueError("The training environment uses a different joint order")
     opt = torch.optim.Adam(ctrl.heads.parameters(), lr=3e-4)
     p, info = env.get_observations()
-    faults = Faults(args.seed, device)
+    if v2:
+        from .prh_v2 import Bursts
+        faults = Bursts(args.seed, device)
+    else:
+        faults = Faults(args.seed, device)
     n = len(p)
     phase = torch.randint(0, 100, (n,), device=device)
     done = torch.ones(n, dtype=torch.bool, device=device)
@@ -179,26 +197,44 @@ def train(env, args, log):
             for _ in range(24):
                 clean = info["observations"]["depth"]
                 # Independent 2 s periods, 0.8 s fault bursts. Rotate all five fault types.
-                kind = torch.where(phase % 100 < 60, 0, 1 + (phase // 100) % 5)
+                kind = faults.sample(done) if v2 else torch.where(phase % 100 < 60, 0, 1 + (phase // 100) % 5)
                 damaged, labels = faults.apply(clean, kind, done)
                 with torch.no_grad():
-                    reference = ctrl.student(p, clean)
-                action, out = ctrl.step(p, damaged, supervision=labels, reference=reference)
+                    if v2:
+                        clean_grid = ctrl.student.cnn(clean.reshape(-1, 3, 38, 64))
+                        reference = ctrl.student.head(torch.cat((ctrl.student.norm(p), clean_grid), 1))
+                    else:
+                        reference = ctrl.student(p, clean)
+                extras = dict(teacher_gate=i < max(1, args.max_iterations // 3),
+                              clean_grid=clean_grid.reshape(-1, 32, 5, 8)) if v2 else {}
+                action, out = ctrl.step(p, damaged, supervision=labels, reference=reference, **extras)
                 opt.zero_grad(set_to_none=True)
                 out["loss"].backward()
                 torch.nn.utils.clip_grad_norm_(ctrl.heads.parameters(), 1., error_if_nonfinite=True)
                 opt.step()
-                stats.append(torch.stack([out["loss"].detach(), (out["score"]-labels.mean((2, 3))).abs().mean(),
-                                          out["switched"].float().mean(), out["jump"].mean()]))
+                target = out["target"] if v2 else labels.mean((2, 3))
+                row = [out["loss"].detach(), (out["score"]-target).abs().mean(),
+                       out["switched"].float().mean(), out["jump"].mean()]
+                if v2:
+                    row.extend([(out["pixel"] - labels.mean((2, 3))).abs().mean(),
+                                out["adapter_loss"], out["token_loss"], (kind != 0).float().mean(),
+                                (out["beta"] > 0).float().mean()])
+                stats.append(torch.stack(row))
                 p, _, done, info = env.step(action)
                 ctrl.reset(done)
                 phase += 1
             values = torch.stack(stats).mean(0).tolist()
-            for name, value in zip(("loss", "quality_mae", "label_switch_rate", "action_jump"), values):
+            names = ("loss", "quality_mae", "label_switch_rate", "action_jump")
+            if v2:
+                names = ("loss", "action_mae", "switch_rate", "action_jump", "pixel_mae",
+                         "adapter_loss", "token_loss", "fault_fraction", "handover_fraction")
+                writer.add_scalar("PRH/teacher_gate", int(extras["teacher_gate"]), i+1)
+            for name, value in zip(names, values):
                 writer.add_scalar("PRH/" + name, value, i + 1)
             print(f"PRH {i+1}/{args.max_iterations}  loss={values[0]:.5f}  quality MAE={values[1]:.4f}", flush=True)
             if (i + 1) % 100 == 0 or i + 1 == args.max_iterations:
                 path = log / f"prh_{i+1}.pt"
-                torch.save(dict(heads=ctrl.heads.state_dict(), actors=identity,
+                metadata = dict(version="v2", action_scale=ctrl.scale) if v2 else {}
+                torch.save(dict(**metadata, heads=ctrl.heads.state_dict(), actors=identity,
                                 joints=cfg["joint_names"], iteration=i+1), path)
                 print("Saved", path.resolve(), flush=True)

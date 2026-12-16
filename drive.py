@@ -58,7 +58,8 @@ def select_checkpoint(role, explicit):
         return path.resolve()
 
     if role == "prh":
-        runs = [p for p in (ROOT / "logs/prh").glob("*/prh_*.pt") if p.is_file()]
+        runs = [p for folder in ("logs/prh", "logs/prh_v2")
+                for p in (ROOT / folder).glob("*/prh_*.pt") if p.is_file()]
         if runs:
             return max(runs, key=lambda p: p.stat().st_mtime_ns).resolve()
         raise SystemExit("Train PRH first or specify --checkpoint /path/to/prh_N.pt")
@@ -557,6 +558,7 @@ def main():
     if ROLE == "prh":
         from bilnd_depth_lab.prh import load_pair
         actor, cfg, _ = load_pair(blind, student, "cpu", checkpoint=path)
+        print(f"PRH {actor.version} | {path}")
         actor.heads.eval()
     else:
         actor, cfg = load_policy(ROLE, path)
