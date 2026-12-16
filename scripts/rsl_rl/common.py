@@ -16,8 +16,11 @@ def main(mode):
     parser.add_argument("--seed", type=int, default=42)
     if mode == "prh":
         parser.add_argument("--checkpoint_out", type=Path)
-        parser.add_argument("--prh_version", choices=("v1", "v2"), default="v1")
-        parser.add_argument("--action_scale", type=float, default=10., help="v2 exp(-scale * action MSE)")
+        parser.add_argument("--prh_version", choices=("v1", "v2", "v3"), default="v1")
+        parser.add_argument("--risk_horizon", type=int, default=25)
+        for key in ("no_future", "no_temporal", "no_spatial", "one_way"):
+            parser.add_argument("--" + key, action="store_true")
+        parser.add_argument("--action_scale", type=float, default=10., help="v2/v3 exp(-scale * action MSE)")
         parser.add_argument("--blind", type=Path, required=True)
         parser.add_argument("--student", type=Path, required=True)
         parser.add_argument("--max_iterations", type=int, default=500)
@@ -57,6 +60,10 @@ def main(mode):
         parser.error("num_envs must be positive")
     if mode == "train" and (args.max_iterations < 1 or args.mix_steps < 0):
         parser.error("Expected positive iterations and non-negative mix_steps")
+    if mode == "prh" and args.prh_version != "v3" and (
+        args.no_future or args.no_temporal or args.no_spatial or args.one_way or args.risk_horizon != 25
+    ):
+        parser.error("Risk horizon and module switches require --prh_version v3")
     if mode == "prh" and (args.task != "G1-Depth-Student-Velocity-v0" or args.max_iterations < 1
                           or args.level is not None or args.terrain == "course"):
         parser.error("PRH needs the Student task, positive iterations and a training terrain")
@@ -151,7 +158,7 @@ def run(mode, args, app):
             raise ValueError("Expected three 38x64 frames")
         if mode == "prh":
             from bilnd_depth_lab.prh import train
-            log = Path("logs/prh_v2" if args.prh_version == "v2" else "logs/prh") / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+            log = Path("logs/prh" if args.prh_version == "v1" else f"logs/prh_{args.prh_version}") / datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
             log.mkdir(parents=True)
             (log / "args.json").write_text(json.dumps(vars(args), indent=2, default=str))
             train(env, args, log)

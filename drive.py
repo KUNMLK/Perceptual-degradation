@@ -58,7 +58,7 @@ def select_checkpoint(role, explicit):
         return path.resolve()
 
     if role == "prh":
-        runs = [p for folder in ("logs/prh", "logs/prh_v2")
+        runs = [p for folder in ("logs/prh", "logs/prh_v2", "logs/prh_v3")
                 for p in (ROOT / folder).glob("*/prh_*.pt") if p.is_file()]
         if runs:
             return max(runs, key=lambda p: p.stat().st_mtime_ns).resolve()

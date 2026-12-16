@@ -139,7 +139,7 @@ def compatible(a, b):
     return a == b
 
 
-def load_pair(blind_file, student_file, device, mode="prh", checkpoint=None, *, version="v1", scale=10.):
+def load_pair(blind_file, student_file, device, mode="prh", checkpoint=None, *, version="v1", scale=10., disabled=()):
     from .deployment import load_policy, digest
     if any(p.suffix.lower() != ".pt" for p in (blind_file, student_file)):
         raise ValueError("PRH requires Blind and Student .pt checkpoints for CNN feature access")
@@ -156,7 +156,14 @@ def load_pair(blind_file, student_file, device, mode="prh", checkpoint=None, *, 
             raise ValueError("PRH was trained with a different actor pair or joint order")
         version = ck.get("version", "v1")
         scale = ck.get("action_scale", scale)
-    if version == "v2":
+    if version == "v3":
+        from .prh_v3 import ControllerV3, HeadsV3
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("Invalid action reliability scale")
+        ctrl = ControllerV3(blind.to(device), student.to(device), HeadsV3().to(device), mode,
+                            scale, ck["disabled"] if checkpoint else disabled)
+        ctrl.horizon = ck["horizon"] if checkpoint else None
+    elif version == "v2":
         from .prh_v2 import ControllerV2, HeadsV2
         if not math.isfinite(scale) or scale <= 0:
             raise ValueError("Invalid action reliability scale")
@@ -176,6 +183,9 @@ def train(env, args, log):
     torch.manual_seed(args.seed)
     device = env.device
     version = getattr(args, "prh_version", "v1")
+    if version == "v3":
+        from .prh_v3 import train_v3
+        return train_v3(env, args, log)
     v2 = version == "v2"
     ctrl, cfg, identity = load_pair(args.blind, args.student, device, version=version,
                                     scale=getattr(args, "action_scale", 10.))

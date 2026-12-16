@@ -12,6 +12,7 @@ import torch
 from bilnd_depth_lab import course
 from bilnd_depth_lab.prh import Faults, MODES, load_pair
 from bilnd_depth_lab.prh_v2 import Bursts, MODES_V2, action_quality
+from bilnd_depth_lab.prh_v3 import MODES_V3
 from bilnd_depth_lab.sim2sim import Simulation, scene
 
 FAULTS = ("clean", "dropout", "occlusion", "noise", "freeze", "blackout")
@@ -22,9 +23,15 @@ def evaluate(args):
     torch.set_num_threads(1)
     ctrl, cfg, identity = load_pair(args.blind, args.student, "cpu", checkpoint=args.prh)
     ctrl.heads.eval()
-    v2 = ctrl.version == "v2"
+    v3 = ctrl.version == "v3"
+    v2 = ctrl.version in ("v2", "v3")
+    if not v3 and set(args.modes) - set(MODES_V2):
+        raise ValueError("v3 ablations require a v3 checkpoint")
+    if v3:
+        args.disabled = ctrl.disabled
+        args.risk_horizon = ctrl.horizon
     if not v2 and "pixel" in args.modes:
-        raise ValueError("pixel ablation requires a v2 checkpoint")
+        raise ValueError("pixel ablation requires a v2 or v3 checkpoint")
     custom = any(value is not None for value in (args.dropout, args.noise_m, args.occlusion))
     if args.profile == "legacy" and custom:
         raise ValueError("Use --profile varied to override fault strengths")
@@ -47,8 +54,10 @@ def evaluate(args):
         report = csv.writer(summary)
         report.writerow(["mode", "status", "steps", "x_m", "switches", "switch_jump_mean",
                          "jump_mean", "vx_rmse", "bad_frame_recall", "clean_false_alarm",
-                         "y_end_m", "yaw_change_deg", "vy_heading_rms", "min_valid_fraction", "action_mae", "pixel_mae"])
+                         "y_end_m", "yaw_change_deg", "vy_heading_rms", "min_valid_fraction", "action_mae", "pixel_mae",
+                         "to_blind_jump", "to_student_jump", "first_blind_step", "first_recovery_step"])
         for mode in args.modes:
+            enter, recover = [], []
             ctrl.reset()
             ctrl.mode = mode
             sim = Simulation(model, cfg["joint_ids_map"], cfg, seed=args.seed)
@@ -66,7 +75,8 @@ def evaluate(args):
                 log.writerow(["step", "fault", "label_quality", "score", "branch", "switch", "beta",
                               "action_jump_l2", "x_m", "y_m", "vx_heading", "vx_cmd",
                               "vy_heading", "yaw_deg", "yaw_rate_rad_s", "valid_fraction_pre_fault",
-                              "pixel_score", "action_score", "action_target"])
+                              "pixel_score", "action_score", "action_target", "future_score",
+                              "repeat_frames", "token_age"])
                 for i in range(args.steps):
                     p, clean = sim.observe("student", [args.vx, 0., 0.])
                     active = args.start <= i < args.start + args.duration
@@ -103,15 +113,22 @@ def evaluate(args):
                         jumps.append(jump)
                     if out["switched"].item():
                         switches.append(jump)
+                        (recover if out["visual"].item() else enter).append((i, jump))
                     q, score = label.mean().item(), out["score"].item()
                     diagnostic_target = target if v2 and mode != "pixel" else q
-                    if diagnostic_target < .6:
+                    # Future quality and instantaneous action quality have different labels.
+                    if v3 and mode != "pixel":
+                        if kind == 0 and not (args.start + args.duration <= i < args.start + args.duration + 2):
+                            alarms.append(score < .6)
+                    elif diagnostic_target < .6:
                         bad.append(score < .6)
                     elif kind == 0 and not (v2 and args.start + args.duration <= i < args.start + args.duration + 2):
                         alarms.append(score < .6)
                     log.writerow([i, FAULTS[kind], q, score, "student" if out["visual"].item() else "blind",
                                   int(out["switched"].item()), out["beta"].item(), jump, x, y, vx, args.vx,
-                                  vy, math.degrees(yaw), delta / cfg["step_dt"], valid, pixel_score, action_score, target])
+                                  vy, math.degrees(yaw), delta / cfg["step_dt"], valid, pixel_score, action_score, target,
+                                  out["future"].item() if v3 and "no_future" not in ctrl.disabled else "",
+                                  out["repeated"].item() if v3 else "", out["age"].item() if v3 else ""])
                     result = course.result(x, y, z) if args.terrain == "course" else None
                     if z < .2 or r[8] < math.cos(.8):
                         status = "fall"
@@ -123,7 +140,9 @@ def evaluate(args):
                 return float(np.mean(seq)) if seq else ""
             report.writerow([mode, status, i+1, x, len(switches), mean(switches), mean(jumps),
                              math.sqrt(mean(errors)), mean(bad), mean(alarms), y, math.degrees(heading_change),
-                             math.sqrt(lateral_sq/(i+1)), min_valid, mean(action_errors), mean(pixel_errors)])
+                             math.sqrt(lateral_sq/(i+1)), min_valid, mean(action_errors), mean(pixel_errors),
+                             mean([j for _, j in enter]), mean([j for _, j in recover]),
+                             enter[0][0] if enter else "", recover[0][0] if recover else ""])
             summary.flush()
             print(f"{mode:12} {status:12} x={x:.2f} m   switches={len(switches)} "
                   f"y={y:+.2f} m  yaw_change={math.degrees(heading_change):+.1f} deg  "
@@ -134,7 +153,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("blind", "student", "prh"):
         p.add_argument("--" + key, type=Path, required=True)
-    p.add_argument("--modes", nargs="+", choices=MODES_V2, default=MODES)
+    p.add_argument("--modes", nargs="+", choices=MODES_V3, default=MODES)
     p.add_argument("--fault", choices=FAULTS, default="blackout")
     p.add_argument("--profile", choices=("auto", "varied", "legacy"), default="auto")
     p.add_argument("--dropout", type=float, help="Probability of dropping valid rays")

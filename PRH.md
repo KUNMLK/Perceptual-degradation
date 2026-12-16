@@ -1,3 +1,53 @@
+## PRH v3 实验
+
+原始 train_prh.py 仍默认 v1，v2 脚本继续可用。仓库根目录下运行，冻结 Blind 和 Student，不读 Teacher。RUN 可显式指定同一轮直行训练的记录目录，未设置时选择最新写入 Student.txt 的正式批次。先核对终端打印的两个文件。
+
+```bash
+conda activate isaaclab
+bash scripts/prh_v3.sh smoke && bash scripts/prh_v3.sh train
+# 另一个终端
+tensorboard --logdir logs/prh_v3 --port 6006
+```
+
+短测 8 个环境 5 轮，正式默认 NUM_ENVS=64、ITERS=500、SEED=42、HORIZON=25、ACTION_SCALE=10。每轮 24 步。每次独立保存到 logs/prh_v3，RUN 下的 prh_v3_smoke.txt 和 prh_v3_train.txt 分别记录最新短测和正式文件。相同配置重跑会更新对应记录，可用 PRH_V3 指定历史文件。旧 PRH 权重不用于初始化 v3。
+
+### 训练和部署
+
+- 随机分组后，一半环境一直执行退化 Student，提供延迟监督，另一半实际切换。前约三分之一迭代用单步动作标签引导路由，并在部分切换环境中强制故障期交接来收集训练样本。之后和推理时只使用网络估计。训练结束时未满窗口的尾部样本不生成未来标签。
+- 令 E = 2 倍平面速度平方误差 + 0.5 倍偏航角速度平方误差 + 4 倍机体坐标系重力投影水平分量平方和。用最近干净段的 E 指数移动平均作基线（更新率 0.1）。每步代价是 ACTION_SCALE × 同状态动作 MSE，加上故障期间高于基线的跟踪误差（截断到 0–4）。结束帧排除重置后的跟踪误差。默认窗口 25 步（0.5 秒），按 0.97 折扣取加权均值，另加故障期间非超时终止的 4 倍折扣惩罚。可靠性目标为 exp(−总代价)。窗口在回合或故障类型边界截断。该代理不能消除地形、外力和指令变化的影响，也未直接衡量 Blind 的优势。
+- 只使用当前和历史观测做决策。v2 输入之外，增加最近重复帧计数、重复标记、持续时间与机体运动的乘积、缺失率移动平均和四块缺失率。局部质量图监督和单步动作监督仍参与训练。高分时缓存冻结的 32×5×8 网格及可靠性权重，最多保留 15 步。每步重新计算注意力和投影，形成 2×2×8 的空间 Token，允许交接损失更新筛选器。长时间退化后恢复时缓存已过期。
+- 保留 0.45 / 0.75 滞回和硬选择。共享适配器额外输入方向标志，在两个方向上都对选中动作作有限残差修正，15 步内衰减。反向切换重启窗口，重置清空对应环境状态。TensorBoard 看 PRH3/future_mae、future_target、future_pred、to_blind_rate、to_student_rate、handover_fraction、adapter_loss、teacher_gate。第一轮 24 步不足默认窗口，future MAE 显示 pending/off。训练统计不代表通关率。
+
+### 配对评估与消融
+
+```bash
+conda activate mujoco
+# 优先验证上次的失败场景与双向交接
+FAULTS="dropout freeze blackout occlusion" MODES="student no_future no_temporal no_spatial no_token one_way prh" bash scripts/prh_v3.sh eval
+# 全部六种感知条件和十一种模式
+bash scripts/prh_v3.sh eval
+```
+
+默认沿用 v2 的 Level 5、seed 42、0.5 m/s、最多 2200 步，START=100、DURATION=75、DROPOUT=0.05、NOISE_M=0.2。更改 START、LEVEL、SEED 和退化持续时间进行重复实验。每批 logs/prh_v3_eval/seed-*/comparison.csv 汇总结果。To_B、To_S 是各方向切换当步平均 L2 跳变，jump15 使用包含切换帧的完整 15 步且排除窗口内反向切换，空白表示无样本。逐帧 score 为当前模式评分，future_score 是未来可靠性预测，action_target 和 action_mae 仅指单步动作监督。切换后的轨迹没有持续执行 Student 的反事实标签，故未来风险不报告 bad_frame_recall。
+
+| 训练开关 | 单权重评估模式 | 作用 |
+|---|---|---|
+| NO_FUTURE=1 | no_future | 用单步动作评分，关闭未来风险路由 |
+| NO_TEMPORAL=1 | no_temporal | 去掉新增统计，保留 v2 的三帧及帧差 |
+| NO_SPATIAL=1 | no_spatial | 用全局池化重复填充四格 |
+| ONE_WAY=1 | one_way | 恢复 Student 时关闭残差 |
+
+直接评估是同一权重的推理消融。正式训练消融可组合开关，训练与评估均传入相同开关以定位记录文件，例如：
+
+```bash
+conda activate isaaclab
+NO_TEMPORAL=1 bash scripts/prh_v3.sh train
+conda activate mujoco
+NO_TEMPORAL=1 MODES=prh bash scripts/prh_v3.sh eval
+```
+
+关闭的模块不会因切换评估模式重新启用。建议固定训练预算和评估种子，对照原版 v2，分开统计两个方向的跳变。drive.py 可通过 --role prh 和显式 --checkpoint、--blind、--student 加载配套权重。
+
 ## PRH v2 实验
 
 v1 仍是 train_prh.py 的默认版本。使用下列脚本显式选择 v2。它优先读环境变量 RUN，否则选择最近生成 Student.txt 的 logs/straight/train-* 目录。先核对打印的两个文件。若需指定批次，设置 RUN 为该目录。训练冻结 Blind 和 Student，Teacher 不参与。每次训练单独保存权重，指向最新短测和正式权重的文件分别是 RUN 下的 prh_v2_smoke.txt 和 prh_v2_train.txt。
